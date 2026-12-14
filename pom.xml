@@ -17,46 +17,15 @@
         </developer>
     </developers>
     <properties>
-        <maven.compiler.target>1.8</maven.compiler.target>
-        <maven.compiler.source>1.8</maven.compiler.source>
+        <!-- clarity 5 ships Java 21 bytecode, so the build and the runtime need a JDK 21 or newer. -->
+        <maven.compiler.release>21</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     </properties>
-    <repositories>
-        <repository>
-            <id>jitpack.io</id>
-            <url>https://jitpack.io</url>
-        </repository>
-        <repository>
-            <id>sonatype.oss.snapshots</id>
-            <name>Sonatype OSS Snapshot Repository</name>
-            <url>https://oss.sonatype.org/content/repositories/snapshots</url>
-            <releases>
-                <enabled>false</enabled>
-            </releases>
-            <snapshots>
-                <enabled>true</enabled>
-            </snapshots>
-        </repository>
-    </repositories>
     <dependencies>
-<!--
-        <dependency>
-            <groupId>com.github.skadistats</groupId>
-            <artifactId>clarity</artifactId>
-            <version>master-SNAPSHOT</version>
-        </dependency>
--->
-<!--
-        <dependency>
-            <groupId>com.github.skadistats</groupId>
-            <artifactId>clarity</artifactId>
-            <version>0d6fb64f8e93733752e57fa0ec2b0b72dd859d96</version>
-        </dependency>
--->
         <dependency>
             <groupId>com.skadistats</groupId>
             <artifactId>clarity</artifactId>
-            <version>3.1.3</version>
+            <version>5.0.2</version>
         </dependency>
 
         <dependency>
@@ -70,7 +39,7 @@
       <dependency>
         <groupId>com.skadistats</groupId>
         <artifactId>clarity-protobuf</artifactId>
-        <version>5.4</version>
+        <version>7.1</version>
       </dependency>
     </dependencies>
   </dependencyManagement>
@@ -78,8 +47,13 @@
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.14.1</version>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>
-                <version>2.2</version>
+                <version>3.6.1</version>
                 <executions>
                     <execution>
                         <phase>package</phase>
@@ -91,18 +65,10 @@
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>opendota.Main</mainClass>
                                 </transformer>
-                                <transformer implementation="org.atteo.classindex.ClassIndexTransformer" />
                             </transformers>
                         </configuration>
                     </execution>
                 </executions>
-                <dependencies>
-                    <dependency>
-                        <groupId>org.atteo.classindex</groupId>
-                        <artifactId>classindex-transformer</artifactId>
-                        <version>3.4</version>
-                    </dependency>
-                </dependencies>
             </plugin>
         </plugins>
     </build>

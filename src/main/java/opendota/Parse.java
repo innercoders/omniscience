@@ -1,10 +1,8 @@
 package opendota;
 
 import com.google.gson.Gson;
-import com.google.protobuf.GeneratedMessage;
 import skadistats.clarity.io.Util;
 import skadistats.clarity.model.Entity;
-import skadistats.clarity.model.FieldPath;
 import skadistats.clarity.model.StringTable;
 import skadistats.clarity.processor.entities.Entities;
 import skadistats.clarity.processor.entities.OnEntityEntered;
@@ -26,7 +24,7 @@ import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.CDOTAUserMsg_C
 import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.CDOTAUserMsg_ChatWheel;
 import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.CDOTAUserMsg_LocationPing;
 import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.CDOTAUserMsg_SpectatorPlayerUnitOrders;
-import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.DOTA_COMBATLOG_TYPES;
+import skadistats.clarity.wire.dota.common.proto.DOTACombatLog.DOTA_COMBATLOG_TYPES;
 import skadistats.clarity.wire.dota.s2.proto.DOTAS2GcMessagesCommon.CMsgDOTAMatch;
 import skadistats.clarity.wire.shared.s1.proto.S1UserMessages.CUserMsg_SayText2;
 import skadistats.clarity.wire.shared.s2.proto.S2UserMessages.CUserMessageSayText2;
@@ -244,12 +242,6 @@ public class Parse {
             output(e);
         }
         logBuffer = null;
-    }
-
-    // @OnMessage(GeneratedMessage.class)
-    public void onMessage(Context ctx, GeneratedMessage message) {
-        System.err.println(message.getClass().getName());
-        System.out.println(message.toString());
     }
 
     /*
@@ -580,10 +572,11 @@ public class Parse {
         // ctx.getEngineType()
 
         // s1 DT_DOTAGameRulesProxy
-        Entity grp = ctx.getProcessor(Entities.class).getByDtName("CDOTAGamerulesProxy");
-        Entity pr = ctx.getProcessor(Entities.class).getByDtName("CDOTA_PlayerResource");
-        Entity dData = ctx.getProcessor(Entities.class).getByDtName("CDOTA_DataDire");
-        Entity rData = ctx.getProcessor(Entities.class).getByDtName("CDOTA_DataRadiant");
+        Entities entities = ctx.getProcessor(Entities.class);
+        Entity grp = getEntityByDtName(entities, "CDOTAGamerulesProxy");
+        Entity pr = getEntityByDtName(entities, "CDOTA_PlayerResource");
+        Entity dData = getEntityByDtName(entities, "CDOTA_DataDire");
+        Entity rData = getEntityByDtName(entities, "CDOTA_DataRadiant");
 
         // Create draftStage variable
         Integer draftStage = getEntityProperty(grp, "m_pGameRules.m_nGameState", null);
@@ -1013,6 +1006,11 @@ public class Parse {
         return ability;
     }
 
+    // clarity 5 dropped Entities.getByDtName: the first entity of the class, or null.
+    private Entity getEntityByDtName(Entities entities, String dtName) {
+        return entities.stream().filter(Entities.byDtName(dtName)).findFirst().orElse(null);
+    }
+
     public <T> T getEntityProperty(Entity e, String property, Integer idx) {
         try {
             if (e == null) {
@@ -1021,11 +1019,10 @@ public class Parse {
             if (idx != null) {
                 property = property.replace("%i", Util.arrayIdxToString(idx));
             }
-            FieldPath fp = e.getDtClass().getFieldPathForName(property);
-            if (fp == null) {
+            if (!e.hasProperty(property)) {
                 return null;
             }
-            return e.getPropertyForFieldPath(fp);
+            return e.getProperty(property);
         } catch (Exception ex) {
             return null;
         }

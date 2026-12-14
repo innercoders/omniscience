@@ -3,6 +3,7 @@ Replay parse server generating logs from replay files
 
 Quickstart
 ----
+* Requires Java 21 or newer to build and to run (the replay reader is clarity 5)
 * Run the Java project (it'll start a webserver on port 5600)
 * Or build manually with `mvn install`
 * Run manually with `java -jar target/stats-0.1.0.jar`
