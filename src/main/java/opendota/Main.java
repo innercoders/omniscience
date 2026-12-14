@@ -11,6 +11,7 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Timer;
@@ -19,6 +20,8 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
@@ -29,6 +32,7 @@ public class Main {
     private static final int DEFAULT_QUEUE_SIZE = 100;
     private static final int DEFAULT_THREAD_IDLE_MS = 60000;
     private static final int DEFAULT_PROCESS_TIMEOUT_MS = 1800000;
+    private static final Pattern CURL_HTTP_STATUS = Pattern.compile("returned error:?\\s*(\\d{3})");
     private static Semaphore parseLimiter;
     private static Semaphore blobLimiter;
 
@@ -106,19 +110,20 @@ public class Main {
                 try {
                     Map<String, String> query = splitQuery(t.getRequestURI());
                     URL replayUrl = new URL(query.get("replay_url"));
-                    boolean isBz2 = replayUrl.toString().endsWith(".bz2");
                     int processTimeoutMs = parseEnvInt("PARSER_PROCESS_TIMEOUT_MS", DEFAULT_PROCESS_TIMEOUT_MS);
                     String cmd = String.format(
                         "set -euo pipefail; " +
-                        "tmp=$(mktemp /tmp/replay.XXXXXX%s); " +
+                        "tmp=$(mktemp /tmp/replay.XXXXXX.dem); " +
                         "cleanup(){ rm -f \"$tmp\"; }; trap cleanup EXIT; " +
                         "curl --fail --location --connect-timeout 20 --max-time 600 " +
                         "--retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 900 " +
                         "--speed-time 30 --speed-limit 1024 -o \"$tmp\" \"%s\"; " +
-                        "%s \"$tmp\" | curl -X POST -T - localhost:5600 | node processors/createParsedDataBlob.mjs",
-                        isBz2 ? ".dem.bz2" : ".dem",
-                        replayUrl,
-                        isBz2 ? "bunzip2 -c" : "cat"
+                        "magic=$(od -An -tx1 -N4 \"$tmp\" | tr -d '[:space:]'); " +
+                        "if [ \"$magic\" = \"28b52ffd\" ]; then zstd -q -d -c \"$tmp\"; " +
+                        "elif [ \"${magic#425a68}\" != \"$magic\" ]; then bunzip2 -c \"$tmp\"; " +
+                        "else cat \"$tmp\"; fi | " +
+                        "curl --fail -X POST -T - localhost:5600 | node processors/createParsedDataBlob.mjs",
+                        replayUrl
                     );
                     System.err.println(cmd);
                     // Download, unzip, parse, aggregate
@@ -136,8 +141,8 @@ public class Main {
                     boolean finished = proc.waitFor(processTimeoutMs, TimeUnit.MILLISECONDS);
                     if (!finished) {
                         proc.destroyForcibly();
-                        t.sendResponseHeaders(504, 0);
-                        t.getResponseBody().close();
+                        sendParserFailure(t, "replay_timeout", "download", true,
+                            "Replay download/decompression pipeline timed out", null);
                         return;
                     }
                     int exitCode = proc.exitValue();
@@ -148,30 +153,12 @@ public class Main {
                         Thread.currentThread().interrupt();
                     }
 
-                    System.err.println(error.toString());
+                    String errorText = error.toString("UTF-8");
+                    System.err.println(errorText);
                     if (exitCode != 0) {
-                        // We can send 200 status here and no response if expected error (read the error string)
-                        // Maybe we can pass the specific error info in the response headers
-                        int status = 500;
-                        if (error.toString().contains("curl: (28) Operation timed out")) {
-                            // Parse took too long, maybe China replay?
-                            status = 200;
-                        }
-                        if (error.toString().contains("curl: (22) The requested URL returned error: 502")) {
-                            // Google-Edge-Cache: origin retries exhausted Error: 2010
-                            // Server error, don't retry
-                            status = 200;
-                        }
-                        if (error.toString().contains("bunzip2: Data integrity error when decompressing")) {
-                            // Corrupted replay, don't retry
-                            status = 200;
-                        }
-                        if (error.toString().contains("bunzip2: (stdin) is not a bzip2 file.")) {
-                            // Tried to unzip a non-bz2 file
-                            status = 200;
-                        }
-                        t.sendResponseHeaders(status, 0);
-                        t.getResponseBody().close();
+                        BlobFailure failure = classifyBlobFailure(errorText, exitCode);
+                        sendParserFailure(t, failure.code, failure.phase, failure.retryable,
+                            failure.message, failure.upstreamStatus);
                     } else {
                         t.sendResponseHeaders(200, output.size());
                         output.writeTo(t.getResponseBody());
@@ -179,7 +166,9 @@ public class Main {
                     }
                 }
                 catch(InterruptedException e) {
-                    e.printStackTrace();
+                    Thread.currentThread().interrupt();
+                    sendParserFailure(t, "parser_interrupted", "parser", true,
+                        "Parser process was interrupted", null);
                 }
             } finally {
                 release(blobLimiter);
@@ -241,6 +230,103 @@ public class Main {
     private static void release(Semaphore limiter) {
         if (limiter != null) {
             limiter.release();
+        }
+    }
+
+    private static BlobFailure classifyBlobFailure(String errorText, int exitCode) {
+        String error = errorText == null ? "" : errorText;
+        String lower = error.toLowerCase();
+        Integer upstreamStatus = extractCurlStatus(error);
+
+        if (error.contains("curl: (28)") || lower.contains("operation timed out")) {
+            return new BlobFailure("replay_timeout", "download", true,
+                "Replay download timed out", upstreamStatus);
+        }
+
+        if (upstreamStatus != null) {
+            if (upstreamStatus == 404) {
+                return new BlobFailure("replay_404", "download", false,
+                    "Replay URL returned 404", upstreamStatus);
+            }
+            if (upstreamStatus == 403) {
+                return new BlobFailure("replay_403", "download", true,
+                    "Replay URL returned 403", upstreamStatus);
+            }
+            if (upstreamStatus == 429) {
+                return new BlobFailure("rate_limit", "download", true,
+                    "Replay URL returned 429", upstreamStatus);
+            }
+            if (upstreamStatus >= 500) {
+                return new BlobFailure(upstreamStatus == 502 ? "replay_502" : "replay_5xx", "download", true,
+                    "Replay URL returned " + upstreamStatus, upstreamStatus);
+            }
+            return new BlobFailure("replay_http_error", "download", false,
+                "Replay URL returned " + upstreamStatus, upstreamStatus);
+        }
+
+        if (lower.contains("data integrity error")
+                || lower.contains("compressed file ends unexpectedly")
+                || lower.contains("is not a bzip2 file")) {
+            return new BlobFailure("invalid_replay", "decompression", false,
+                "Replay file failed decompression", null);
+        }
+
+        return new BlobFailure("parser_internal_error", "parser", true,
+            "Parser pipeline exited with code " + exitCode, null);
+    }
+
+    private static Integer extractCurlStatus(String errorText) {
+        Matcher matcher = CURL_HTTP_STATUS.matcher(errorText);
+        if (!matcher.find()) return null;
+        try {
+            return Integer.valueOf(matcher.group(1));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static void sendParserFailure(HttpExchange t, String code, String phase, boolean retryable,
+            String message, Integer upstreamStatus) throws IOException {
+        StringBuilder json = new StringBuilder();
+        json.append("{\"code\":\"").append(jsonEscape(code)).append("\"");
+        json.append(",\"phase\":\"").append(jsonEscape(phase)).append("\"");
+        json.append(",\"retryable\":").append(retryable);
+        json.append(",\"message\":\"").append(jsonEscape(message)).append("\"");
+        if (upstreamStatus != null) {
+            json.append(",\"upstreamStatus\":").append(upstreamStatus);
+        }
+        json.append("}");
+
+        byte[] body = json.toString().getBytes(StandardCharsets.UTF_8);
+        t.getResponseHeaders().set("Content-Type", "application/json");
+        t.sendResponseHeaders(200, body.length);
+        t.getResponseBody().write(body);
+        t.getResponseBody().close();
+    }
+
+    private static String jsonEscape(String value) {
+        if (value == null) return "";
+        return value
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t");
+    }
+
+    private static class BlobFailure {
+        final String code;
+        final String phase;
+        final boolean retryable;
+        final String message;
+        final Integer upstreamStatus;
+
+        BlobFailure(String code, String phase, boolean retryable, String message, Integer upstreamStatus) {
+            this.code = code;
+            this.phase = phase;
+            this.retryable = retryable;
+            this.message = message;
+            this.upstreamStatus = upstreamStatus;
         }
     }
 
