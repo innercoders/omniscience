@@ -1,10 +1,8 @@
 package opendota;
 
 import com.google.gson.Gson;
-import com.google.protobuf.GeneratedMessage;
 import skadistats.clarity.io.Util;
 import skadistats.clarity.model.Entity;
-import skadistats.clarity.model.FieldPath;
 import skadistats.clarity.model.StringTable;
 import skadistats.clarity.processor.entities.Entities;
 import skadistats.clarity.processor.entities.OnEntityEntered;
@@ -26,7 +24,7 @@ import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.CDOTAUserMsg_C
 import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.CDOTAUserMsg_ChatWheel;
 import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.CDOTAUserMsg_LocationPing;
 import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.CDOTAUserMsg_SpectatorPlayerUnitOrders;
-import skadistats.clarity.wire.dota.common.proto.DOTAUserMessages.DOTA_COMBATLOG_TYPES;
+import skadistats.clarity.wire.dota.common.proto.DOTACombatLog.DOTA_COMBATLOG_TYPES;
 import skadistats.clarity.wire.dota.s2.proto.DOTAS2GcMessagesCommon.CMsgDOTAMatch;
 import skadistats.clarity.wire.shared.s1.proto.S1UserMessages.CUserMsg_SayText2;
 import skadistats.clarity.wire.shared.s2.proto.S2UserMessages.CUserMessageSayText2;
@@ -81,6 +79,7 @@ public class Parse {
         public Float stuns;
         public Integer hero_id;
         public Integer variant;
+        public Integer facet_hero_id;
         public transient List<Item> hero_inventory;
         public Integer itemslot;
         public Integer charges;
@@ -244,12 +243,6 @@ public class Parse {
             output(e);
         }
         logBuffer = null;
-    }
-
-    // @OnMessage(GeneratedMessage.class)
-    public void onMessage(Context ctx, GeneratedMessage message) {
-        System.err.println(message.getClass().getName());
-        System.out.println(message.toString());
     }
 
     /*
@@ -580,10 +573,11 @@ public class Parse {
         // ctx.getEngineType()
 
         // s1 DT_DOTAGameRulesProxy
-        Entity grp = ctx.getProcessor(Entities.class).getByDtName("CDOTAGamerulesProxy");
-        Entity pr = ctx.getProcessor(Entities.class).getByDtName("CDOTA_PlayerResource");
-        Entity dData = ctx.getProcessor(Entities.class).getByDtName("CDOTA_DataDire");
-        Entity rData = ctx.getProcessor(Entities.class).getByDtName("CDOTA_DataRadiant");
+        Entities entities = ctx.getProcessor(Entities.class);
+        Entity grp = getEntityByDtName(entities, "CDOTAGamerulesProxy");
+        Entity pr = getEntityByDtName(entities, "CDOTA_PlayerResource");
+        Entity dData = getEntityByDtName(entities, "CDOTA_DataDire");
+        Entity rData = getEntityByDtName(entities, "CDOTA_DataRadiant");
 
         // Create draftStage variable
         Integer draftStage = getEntityProperty(grp, "m_pGameRules.m_nGameState", null);
@@ -743,6 +737,7 @@ public class Parse {
                 for (int i = 0; i < numPlayers; i++) {
                     Integer hero = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_nSelectedHeroID", validIndices[i]);
                     Integer variant = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_nSelectedHeroVariant", validIndices[i]);
+                    Integer facetHeroId = null;
                     int handle = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_hSelectedHero", validIndices[i]);
                     int playerTeam = getEntityProperty(pr, "m_vecPlayerData.%i.m_iPlayerTeam", validIndices[i]);
                     int teamSlot = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_iTeamSlot", validIndices[i]);
@@ -759,9 +754,11 @@ public class Parse {
                             validIndices[i]);
                     entry.firstblood_claimed = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_iFirstBloodClaimed",
                             validIndices[i]);
-                    entry.teamfight_participation = getEntityProperty(pr,
+                    Float teamfightParticipation = getEntityProperty(pr,
                             "m_vecPlayerTeamData.%i.m_flTeamFightParticipation", validIndices[i]);
-                    ;
+                    if (teamfightParticipation != null && teamfightParticipation != Float.POSITIVE_INFINITY) {
+                        entry.teamfight_participation = teamfightParticipation;
+                    }
                     entry.level = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_iLevel", validIndices[i]);
                     entry.kills = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_iKills", validIndices[i]);
                     entry.deaths = getEntityProperty(pr, "m_vecPlayerTeamData.%i.m_iDeaths", validIndices[i]);
@@ -796,6 +793,13 @@ public class Parse {
                     if (e != null) {
                         // System.err.println(e);
                         //CBodyComponent.m_cell[XY] * 128 + CBodyComponent.m_vec[XY]
+                        Object facetKeyValue = getEntityProperty(e, "m_iHeroFacetKey", null);
+                        if (facetKeyValue instanceof Number) {
+                            long facetKey = ((Number) facetKeyValue).longValue();
+                            facetHeroId = (int) (facetKey >> (4 * 8));
+                            variant = (int) (facetKey & 0xFF);
+                        }
+
                         Integer cx = getEntityProperty(e, "CBodyComponent.m_cellX", null);
                         Integer cy = getEntityProperty(e, "CBodyComponent.m_cellY", null);
 
@@ -811,6 +815,7 @@ public class Parse {
                         entry.unit = e.getDtClass().getDtName();
                         entry.hero_id = hero;
                         entry.variant = variant;
+                        entry.facet_hero_id = facetHeroId;
                         entry.life_state = getEntityProperty(e, "m_lifeState", null);
                         // check if hero has been assigned to entity
                         if (hero > 0) {
@@ -952,7 +957,11 @@ public class Parse {
         if (eItem == null) {
             throw new UnknownItemFoundException(String.format("Can't find item by its handle (%d)", hItem));
         }
-        String itemName = stEntityNames.getNameByIndex(eItem.getProperty("m_pEntity.m_nameStringableIndex"));
+        Integer itemNameIdx = getAbilityEntityStringTableIndex(eItem);
+        if (itemNameIdx == null) {
+            throw new UnknownItemFoundException("Can't read item name string table index from entity");
+        }
+        String itemName = stEntityNames.getNameByIndex(itemNameIdx);
         if (itemName == null) {
             throw new UnknownItemFoundException("Can't get item name from EntityName string table");
         }
@@ -1001,7 +1010,11 @@ public class Parse {
         if (eAbility == null) {
             throw new UnknownAbilityFoundException(String.format("Can't find ability by its handle (%d)", hAbility));
         }
-        String abilityName = stEntityNames.getNameByIndex(eAbility.getProperty("m_pEntity.m_nameStringableIndex"));
+        Integer stringTableIdx = getAbilityEntityStringTableIndex(eAbility);
+        if (stringTableIdx == null) {
+            throw new UnknownAbilityFoundException("Can't read ability name string table index from entity");
+        }
+        String abilityName = stEntityNames.getNameByIndex(stringTableIdx);
         if (abilityName == null) {
             throw new UnknownAbilityFoundException("Can't get ability name from EntityName string table");
         }
@@ -1013,6 +1026,20 @@ public class Parse {
         return ability;
     }
 
+    // clarity 5 dropped Entities.getByDtName: the first entity of the class, or null.
+    private Entity getEntityByDtName(Entities entities, String dtName) {
+        return entities.stream().filter(Entities.byDtName(dtName)).findFirst().orElse(null);
+    }
+
+    private Integer getAbilityEntityStringTableIndex(Entity e) {
+        Integer idx = getEntityProperty(e, "m_pEntity.m_nameStringTableIndex", null);
+        if (idx == null) {
+            return getEntityProperty(e, "m_pEntity.m_nameStringableIndex", null);
+        }
+        return idx;
+    }
+
+
     public <T> T getEntityProperty(Entity e, String property, Integer idx) {
         try {
             if (e == null) {
@@ -1021,11 +1048,10 @@ public class Parse {
             if (idx != null) {
                 property = property.replace("%i", Util.arrayIdxToString(idx));
             }
-            FieldPath fp = e.getDtClass().getFieldPathForName(property);
-            if (fp == null) {
+            if (!e.hasProperty(property)) {
                 return null;
             }
-            return e.getPropertyForFieldPath(fp);
+            return e.getProperty(property);
         } catch (Exception ex) {
             return null;
         }
